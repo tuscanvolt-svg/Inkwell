@@ -69,7 +69,9 @@
     <button id="r-back" aria-label="Back to library">&#x2039; Library</button>
     <span id="r-title"></span>
     <span class="bar-right">
+      <button id="r-about-btn" aria-label="About this book">About</button>
       <button id="r-toc-btn" aria-label="Contents">Contents</button>
+      <button id="r-notes-btn" aria-label="Highlights and notes">Notes</button>
       <button id="r-fav-btn" class="heart" aria-label="Favorite"></button>
       <button id="r-aa-btn" aria-label="Text settings">Aa</button>
     </span>
@@ -80,6 +82,22 @@
     <span id="r-where"></span>
   </footer>
   <div id="r-toc" class="panel" hidden><h3>Contents</h3><ol id="r-toc-list"></ol></div>
+  <div id="r-about" class="panel" hidden><h3 id="r-about-title"></h3><p id="r-about-author" class="muted"></p><p id="r-about-desc"></p></div>
+  <div id="r-notes" class="panel" hidden>
+    <h3>Highlights &amp; notes</h3>
+    <button id="r-page-note" class="pill wide">+ Note for this page</button>
+    <p id="r-notes-empty" class="muted">Hold a word, then drag to mark more. Let go to highlight it or add a note.</p>
+    <ol id="r-notes-list"></ol>
+  </div>
+  <div id="mark" hidden>
+    <button data-color="yellow" class="dot" style="background:#f7d54a" aria-label="Yellow highlight"></button>
+    <button data-color="green" class="dot" style="background:#7fd38a" aria-label="Green highlight"></button>
+    <button data-color="blue" class="dot" style="background:#7fb4ff" aria-label="Blue highlight"></button>
+    <button data-color="pink" class="dot" style="background:#ff9ec4" aria-label="Pink highlight"></button>
+    <button data-act="note">Note</button>
+    <button data-act="copy">Copy</button>
+    <button data-act="delete" class="danger">Remove</button>
+  </div>
   <div id="r-aa" class="panel small" hidden>
     <div class="opt-row"><button data-size="-1" aria-label="Smaller text">A</button><button data-size="1" aria-label="Bigger text" class="big">A</button></div>
     <div class="opt-row">
@@ -95,10 +113,21 @@
   <div class="sheet-card">
     <h3 id="sheet-title"></h3>
     <p id="sheet-author"></p>
+    <p id="sheet-desc" class="desc"></p>
     <button id="sheet-read" class="pill wide">Read</button>
     <button id="sheet-fav" class="pill wide"></button>
     <button id="sheet-save" class="pill wide"></button>
     <button id="sheet-close" class="link">Close</button>
+  </div>
+</div>
+
+<div id="note-sheet" class="sheet" hidden>
+  <div class="sheet-card">
+    <h3>Note</h3>
+    <p id="note-quote" class="quote"></p>
+    <textarea id="note-text" rows="6" placeholder="Write your note..."></textarea>
+    <button id="note-save" class="pill wide">Save note</button>
+    <button id="note-cancel" class="link">Cancel</button>
   </div>
 </div>
 

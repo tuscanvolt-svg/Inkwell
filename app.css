@@ -109,3 +109,25 @@ foliate-view { display: block; width: 100%; height: 100%; }
 .opt-row button.big { font-size: 24px; }
 .opt-row button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .sw.light { background: #fbf8f2; color: #222; } .sw.sepia { background: #f3e7cf; color: #4a3b28; } .sw.dark { background: #121212; color: #ddd; }
+
+/* v1.04: own text marking (iOS's Copy / Share menu is switched off inside books), highlights, notes, book descriptions */
+#reader { -webkit-touch-callout: none; }
+.muted { color: var(--muted); opacity: .8; font-size: 14px; }
+#r-about p { line-height: 1.5; margin: 6px 0 0; }
+.desc { text-align: left; line-height: 1.45; font-size: 15px; max-height: 40vh; overflow: auto; }
+#mark { position: fixed; z-index: 15; display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-radius: 14px;
+  background: #2b2622; color: #fff; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+#mark button { color: #fff; font-size: 15px; padding: 6px 8px; }
+#mark .dot { width: 26px; height: 26px; border-radius: 50%; padding: 0; border: 2px solid rgba(255,255,255,.7); }
+#mark .danger { color: #ff9a9a; }
+#r-notes li { display: flex; gap: 10px; align-items: flex-start; border-bottom: 1px solid rgba(128,128,128,.15); }
+#r-notes li button.go { flex: 1; border: 0; padding: 10px 2px; }
+#r-notes li i { flex: 0 0 12px; height: 12px; border-radius: 50%; margin-top: 15px; }
+#r-notes q { display: block; font-family: var(--serif); font-size: 14px; opacity: .85; }
+#r-notes q::before, #r-notes q::after { content: ""; }
+#r-notes .n { display: block; font-size: 15px; margin-top: 4px; white-space: pre-wrap; }
+#r-notes .where { display: block; font-size: 12px; opacity: .6; margin-top: 3px; }
+#r-page-note { margin-bottom: 10px; }
+.quote { font-family: var(--serif); font-style: italic; text-align: left; max-height: 20vh; overflow: auto; }
+#note-text { font: 16px var(--sans); padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--fg);
+  width: 100%; resize: vertical; -webkit-user-select: text; user-select: text; }

@@ -1,4 +1,5 @@
 import './foliate/view.js'
+import { Overlayer } from './foliate/overlayer.js'
 
 const $ = s => document.querySelector(s)
 const enc = new TextEncoder()
@@ -68,6 +69,7 @@ let progress = {}   // id -> { cfi, fraction, ext, at }  never removed, so a rem
 let saved = {}      // id -> sig of the copy in OPFS, set when the whole book is there
 const sig = b => b.chunks.map(c => c[0]).join('')   // chunk names follow the content, so a new copy has a new sig
 let favs = {}       // id -> time it was added to Favorites
+let notes = {}      // id -> [{ value: cfi, color, text, note, page, where, frac, at }]  highlights and notes, saved on this iPad (IndexedDB) and kept forever
 let settings = { size: 100, theme: 'light', font: 'serif' }
 const covers = new Map()   // id -> object URL
 
@@ -94,6 +96,7 @@ const start = async () => {
     progress = (await get('progress')) || {}
     saved = (await get('saved')) || {}
     favs = (await get('favs')) || {}
+    notes = (await get('notes')) || {}
     settings = { ...settings, ...(await get('settings')) }
     const stored = await get('key')
     const fromLink = new URLSearchParams(location.hash.slice(1)).get('p')
@@ -285,6 +288,8 @@ const openSheet = b => {
     sheetBook = b
     $('#sheet-title').textContent = b.title
     $('#sheet-author').textContent = [b.author, (b.size / 1048576).toFixed(1) + ' MB'].filter(Boolean).join(' \u00b7 ')
+    $('#sheet-desc').textContent = b.desc || ''
+    $('#sheet-desc').hidden = !b.desc
     $('#sheet-fav').textContent = favs[b.id] ? 'Remove from Favorites' : 'Add to Favorites'
     $('#sheet-save').textContent = jobs.has(b.id) ? 'Saving...' : saved[b.id] ? 'Remove from this iPad' : 'Save to this iPad'
     $('#sheet').hidden = false
@@ -410,6 +415,7 @@ const css = () => {
     body, p, div, span, li, blockquote, td { font-family: ${FONTS[settings.font]} !important; }
     p, li, blockquote, dd { line-height: 1.55; text-align: justify; -webkit-hyphens: auto; hyphens: auto; widows: 2; orphans: 2; }
     pre { white-space: pre-wrap !important; }
+    html, body { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }
     ${settings.theme === 'dark' ? 'body * { color: inherit !important; background-color: transparent !important; } a { color: #9db8ff !important; }' : ''}`
 }
 const applySettings = () => {
@@ -429,16 +435,25 @@ $('#r-aa').addEventListener('click', e => {
     applySettings()
 })
 
+const PANELS = ['#r-toc', '#r-aa', '#r-notes', '#r-about']
+const anyPanel = () => PANELS.some(p => !$(p).hidden)
+const togglePanel = id => {
+    const open = $(id).hidden
+    PANELS.forEach(p => $(p).hidden = true)
+    $(id).hidden = !open
+    clearTimeout(chromeTimer)
+    return open
+}
 const chrome = (on, autoHide = false) => {
     $('#reader').classList.toggle('chrome', on)
     clearTimeout(chromeTimer)
-    if (!on) { $('#r-toc').hidden = true; $('#r-aa').hidden = true }
+    if (!on) PANELS.forEach(p => $(p).hidden = true)
     if (on && autoHide) chromeTimer = setTimeout(() => chrome(false), 4000)
 }
 // left quarter = back a page, right quarter = forward, middle or top strip = show/hide the menu bars
 const tapAt = (x, y) => {
     const w = innerWidth
-    if (!$('#r-toc').hidden || !$('#r-aa').hidden) return chrome(false)
+    if (anyPanel()) return chrome(false)
     if (y < innerHeight * 0.15 || (x >= w * 0.25 && x <= w * 0.75)) chrome(!$('#reader').classList.contains('chrome'))
     else if (x < w * 0.25) { chrome(false); view.goLeft() }
     else { chrome(false); view.goRight() }
@@ -457,6 +472,7 @@ const onTap = (target, toPage, skip = () => false) => {
 }
 $('#r-mini').addEventListener('click', () => chrome(true))
 const keys = e => {
+    if (e.target?.closest?.('textarea, input') || !$('#note-sheet').hidden) return
     if (e.key === 'ArrowLeft') view?.goLeft()
     else if (e.key === 'ArrowRight' || e.key === ' ') view?.goRight()
 }
@@ -484,14 +500,31 @@ const openReader = async (b, file) => {
         closeReader()
         return toast("This book can't be opened. It may be copy-protected.")
     }
-    view.addEventListener('load', ({ detail: { doc } }) => {
+    drawn.clear()
+    view.addEventListener('draw-annotation', ({ detail: { draw, annotation, doc, range } }) => {
+        if (annotation.temp) return draw(Overlayer.highlight, { color: '#7fb4ff' })
+        drawn.set(annotation.value, { doc, range })
+        draw(annotation.note ? withNote : Overlayer.highlight, { color: COLORS[annotation.color] || COLORS.yellow })
+    })
+    view.addEventListener('create-overlay', () => setTimeout(drawAll, 0))   // a chapter came on screen: draw its highlights
+    view.addEventListener('load', ({ detail: { doc, index } }) => {
         onTap(doc, (x, y) => {
             const r = doc.defaultView.frameElement.getBoundingClientRect()
             return [r.left + x, r.top + y]
-        }, e => e.target.closest?.('a') || doc.getSelection()?.toString())
+        }, e => {
+            if (!$('#mark').hidden) { if (Date.now() - markAt > 600) closeMark(); return true }
+            const hit = hitNote(doc, e.clientX, e.clientY)
+            if (hit) { openMark({ doc, index, range: hit.range, existing: hit.a }); return true }
+            return !!e.target.closest?.('a')
+        })
         doc.addEventListener('keydown', keys)
+        setupMarking(doc, index)
     })
-    onTap(view, (x, y) => [x, y])
+    onTap(view, (x, y) => [x, y], () => { if ($('#mark').hidden) return false; closeMark(); return true })
+    $('#r-about-btn').hidden = !b.desc
+    $('#r-about-title').textContent = b.title
+    $('#r-about-author').textContent = b.author || ''
+    $('#r-about-desc').textContent = b.desc || ''
     view.addEventListener('relocate', ({ detail: d }) => {
         $('#r-slider').value = d.fraction
         lastHref = d.tocItem?.href
@@ -543,17 +576,13 @@ const buildToc = toc => {
     $('#r-toc-btn').hidden = !toc.length
 }
 $('#r-toc-btn').addEventListener('click', () => {
-    $('#r-aa').hidden = true
-    $('#r-toc').hidden = !$('#r-toc').hidden
-    clearTimeout(chromeTimer)
+    togglePanel('#r-toc')
     document.querySelectorAll('#r-toc-list button').forEach(b => b.classList.toggle('here', b.dataset.href === lastHref))
     $('#r-toc-list .here')?.scrollIntoView({ block: 'center' })
 })
-$('#r-aa-btn').addEventListener('click', () => {
-    $('#r-toc').hidden = true
-    $('#r-aa').hidden = !$('#r-aa').hidden
-    clearTimeout(chromeTimer)
-})
+$('#r-aa-btn').addEventListener('click', () => togglePanel('#r-aa'))
+$('#r-about-btn').addEventListener('click', () => togglePanel('#r-about'))
+$('#r-notes-btn').addEventListener('click', () => { if (togglePanel('#r-notes')) renderNotes() })
 $('#r-slider').addEventListener('input', e => view?.goToFraction(+e.target.value))
 $('#r-slider').addEventListener('pointerdown', () => clearTimeout(chromeTimer))
 
@@ -561,6 +590,8 @@ const closeReader = async () => {
     await saveProgress()
     view?.close()
     view?.remove()
+    closeMark()
+    $('#note-sheet').hidden = true
     view = null
     chrome(false)
     $('#reader').hidden = true
@@ -569,5 +600,209 @@ const closeReader = async () => {
 }
 $('#r-back').addEventListener('click', closeReader)
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress() })
+
+// ---------- highlights and notes
+// iOS's own Copy / Look Up / Share menu is switched off inside books (it is not ours and can't be changed). Instead:
+// hold a word for half a second, drag to mark more, let go -> Inkwell's own menu: highlight colors, Note, Copy.
+// Tap a highlight to change its color, edit its note or remove it. Everything is saved on this iPad right away.
+const COLORS = { yellow: '#f7d54a', green: '#7fd38a', blue: '#7fb4ff', pink: '#ff9ec4' }
+const drawn = new Map()   // cfi -> { doc, range } of highlights on screen (to tap them)
+const bookNotes = () => (notes[book.id] ||= [])
+const saveNotes = () => put('notes', notes).catch(e => { log('notes: ' + e); toast('Could not save. Is the iPad full?') })
+const drawAll = () => { if (view) for (const a of bookNotes()) if (!a.page) view.addAnnotation(a).catch(() => {}) }
+const SVG = 'http://www.w3.org/2000/svg'
+const withNote = (rects, options) => {   // a highlight with a note: a small dot at its start
+    const g = document.createElementNS(SVG, 'g')
+    g.append(Overlayer.highlight(rects, options))
+    const r = rects[0]
+    if (r) {
+        const c = document.createElementNS(SVG, 'circle')
+        Object.entries({ cx: r.left, cy: r.top, r: 6, fill: '#e0476b', stroke: '#fff', 'stroke-width': 1.5 }).forEach(([k, v]) => c.setAttribute(k, v))
+        g.append(c)
+    }
+    return g
+}
+const hitNote = (doc, x, y) => {
+    for (const a of bookNotes()) {
+        const d = drawn.get(a.value)
+        if (!d || d.doc !== doc) continue
+        for (const r of d.range.getClientRects())
+            if (x >= r.left - 3 && x <= r.right + 3 && y >= r.top - 3 && y <= r.bottom + 3) return { a, range: d.range }
+    }
+    return null
+}
+const wordAt = (doc, x, y) => {   // the word under the finger (selection itself is off, so this is found by hand)
+    const el = doc.elementFromPoint(x, y)
+    if (!el || el === doc.body || el === doc.documentElement) return null
+    const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+    const r = doc.createRange()
+    for (let n; (n = walker.nextNode());) {
+        const re = /[\p{L}\p{N}'\u2019-]+/gu
+        for (let m; (m = re.exec(n.data));) {
+            r.setStart(n, m.index)
+            r.setEnd(n, m.index + m[0].length)
+            for (const b of r.getClientRects())
+                if (x >= b.left - 2 && x <= b.right + 2 && y >= b.top - 2 && y <= b.bottom + 2) return r.cloneRange()
+        }
+    }
+    return null
+}
+let tempValue = null, markCtx = null, markAt = 0
+const showTemp = (index, range) => {
+    const value = view.getCFI(index, range)
+    if (tempValue && tempValue !== value) view.deleteAnnotation({ value: tempValue }).catch(() => {})
+    tempValue = value
+    view.addAnnotation({ value, temp: true }).catch(() => {})
+}
+const setupMarking = (doc, index) => {
+    let hold = null, marking = null, frame = 0
+    doc.addEventListener('contextmenu', e => e.preventDefault())
+    doc.addEventListener('touchstart', e => {
+        clearTimeout(hold?.timer)
+        hold = null
+        if (e.touches.length !== 1 || !$('#mark').hidden) return
+        const { clientX: x, clientY: y } = e.touches[0]
+        hold = { x, y, timer: setTimeout(() => {
+            const w = wordAt(doc, x, y)
+            if (!w) return
+            marking = { anchor: w, range: w }
+            showTemp(index, w)
+        }, 550) }      // longer than a tap (500 ms), so a hold never also turns the page
+    }, { capture: true, passive: true })
+    doc.addEventListener('touchmove', e => {
+        const t = e.touches[0]
+        if (marking) {                                   // dragging to mark more: the page must not turn
+            e.preventDefault()
+            e.stopImmediatePropagation()
+            cancelAnimationFrame(frame)
+            frame = requestAnimationFrame(() => {
+                const w = wordAt(doc, t.clientX, t.clientY)
+                if (!w || !marking) return
+                const r = doc.createRange()
+                const a = marking.anchor
+                if (w.compareBoundaryPoints(Range.START_TO_START, a) < 0) { r.setStart(w.startContainer, w.startOffset); r.setEnd(a.endContainer, a.endOffset) }
+                else { r.setStart(a.startContainer, a.startOffset); r.setEnd(w.endContainer, w.endOffset) }
+                marking.range = r
+                showTemp(index, r)
+            })
+            return
+        }
+        if (hold && Math.hypot(t.clientX - hold.x, t.clientY - hold.y) > 10) { clearTimeout(hold.timer); hold = null }
+    }, { capture: true, passive: false })
+    const end = () => {
+        clearTimeout(hold?.timer)
+        hold = null
+        cancelAnimationFrame(frame)
+        if (!marking) return
+        const range = marking.range
+        marking = null
+        openMark({ doc, index, range })
+    }
+    doc.addEventListener('touchend', end, true)
+    doc.addEventListener('touchcancel', end, true)
+}
+const openMark = ctx => {
+    markCtx = ctx
+    markAt = Date.now()
+    if (!ctx.existing) showTemp(ctx.index, ctx.range)
+    const m = $('#mark')
+    m.querySelector('[data-act="delete"]').hidden = !ctx.existing
+    m.hidden = false
+    const fr = ctx.doc.defaultView.frameElement.getBoundingClientRect()
+    const rr = ctx.range.getBoundingClientRect()
+    const w = m.offsetWidth, h = m.offsetHeight
+    let top = fr.top + rr.top - h - 12
+    if (top < 10) top = fr.top + rr.bottom + 12
+    m.style.left = Math.max(10, Math.min(innerWidth - w - 10, fr.left + rr.left + rr.width / 2 - w / 2)) + 'px'
+    m.style.top = Math.max(10, Math.min(innerHeight - h - 10, top)) + 'px'
+}
+const closeMark = () => {
+    $('#mark').hidden = true
+    if (tempValue && view) view.deleteAnnotation({ value: tempValue }).catch(() => {})
+    tempValue = null
+    markCtx = null
+    drawAll()   // a saved highlight under the blue marking comes back
+}
+const newNote = ctx => ({
+    value: view.getCFI(ctx.index, ctx.range), color: 'yellow', text: ctx.range.toString().replace(/\s+/g, ' ').trim().slice(0, 500),
+    note: '', where: view.lastLocation?.tocItem?.label?.trim() || '', frac: view.lastLocation?.fraction || 0, at: Date.now(),
+})
+$('#mark').addEventListener('click', async e => {
+    const btn = e.target.closest('button')
+    const ctx = markCtx
+    if (!btn || !ctx) return
+    const list = bookNotes()
+    let a = ctx.existing
+    if (btn.dataset.color) {
+        if (!a) { a = newNote(ctx); list.push(a) }
+        a.color = btn.dataset.color
+        await saveNotes()
+        closeMark()
+    } else if (btn.dataset.act === 'note') {
+        const fresh = !a
+        if (fresh) a = newNote(ctx)
+        closeMark()
+        openNote(a, fresh)
+    } else if (btn.dataset.act === 'copy') {
+        const text = ctx.range.toString()
+        closeMark()
+        navigator.clipboard?.writeText(text).then(() => toast('Copied'), () => toast('Could not copy'))
+    } else if (btn.dataset.act === 'delete' && a) {
+        notes[book.id] = list.filter(x => x !== a)
+        drawn.delete(a.value)
+        view.deleteAnnotation(a).catch(() => {})
+        await saveNotes()
+        closeMark()
+        toast('Highlight removed')
+    }
+})
+let noteFor = null, noteFresh = false
+const openNote = (a, fresh) => {
+    noteFor = a
+    noteFresh = fresh
+    $('#note-quote').textContent = a.text ? `\u201c${a.text}\u201d` : (a.where ? `Page note \u00b7 ${a.where}` : 'Page note')
+    $('#note-text').value = a.note || ''
+    $('#note-sheet').hidden = false
+    setTimeout(() => $('#note-text').focus(), 50)
+}
+$('#note-cancel').addEventListener('click', () => { $('#note-sheet').hidden = true; noteFor = null })
+$('#note-save').addEventListener('click', async () => {
+    const a = noteFor
+    if (!a || !book) return
+    a.note = $('#note-text').value.trim()
+    const list = bookNotes()
+    if (a.page && !a.note) notes[book.id] = list.filter(x => x !== a)   // an empty page note is just gone
+    else if (noteFresh) list.push(a)
+    $('#note-sheet').hidden = true
+    noteFor = null
+    await saveNotes()
+    if (!a.page) view?.addAnnotation(a).catch(() => {})
+    if (!$('#r-notes').hidden) renderNotes()
+    toast('Note saved')
+})
+$('#r-page-note').addEventListener('click', () => {
+    const loc = view?.lastLocation
+    if (!loc?.cfi) return
+    openNote({ value: loc.cfi, page: true, color: 'yellow', text: '', note: '', where: loc.tocItem?.label?.trim() || '',
+        frac: loc.fraction || 0, at: Date.now() }, true)
+})
+const renderNotes = () => {
+    const list = [...bookNotes()].sort((x, y) => x.frac - y.frac || x.at - y.at)
+    $('#r-notes-empty').hidden = list.length > 0
+    $('#r-notes-list').replaceChildren(...list.map(a => {
+        const li = document.createElement('li')
+        li.append(Object.assign(document.createElement('i'), { style: `background:${COLORS[a.color] || COLORS.yellow}` }))
+        const go = Object.assign(document.createElement('button'), { className: 'go' })
+        if (a.text) go.append(Object.assign(document.createElement('q'), { textContent: a.text.length > 160 ? a.text.slice(0, 160) + '\u2026' : a.text }))
+        if (a.note) go.append(Object.assign(document.createElement('span'), { className: 'n', textContent: a.note }))
+        go.append(Object.assign(document.createElement('span'), { className: 'where',
+            textContent: `${a.page ? 'Page note' : 'Highlight'} \u00b7 ${Math.round(a.frac * 100)}%${a.where ? ' \u00b7 ' + a.where : ''}` }))
+        go.addEventListener('click', () => { view.goTo(a.value).catch(e => log('note: ' + e)); chrome(false) })
+        const edit = Object.assign(document.createElement('button'), { textContent: '\u270E', title: 'Edit note' })
+        edit.addEventListener('click', () => openNote(a, false))
+        li.append(go, edit)
+        return li
+    }))
+}
 
 start().catch(e => { log('start: ' + (e?.stack || e)); showGate('Something went wrong. Close the app and open it again.') })

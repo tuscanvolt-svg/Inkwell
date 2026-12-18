@@ -18,6 +18,7 @@ MAX_SITE = 950 << 20   # GitHub Pages refuses sites over 1 GB
 ITER = 600_000
 NATIVE = {".epub", ".mobi", ".azw", ".azw3", ".kf8", ".prc", ".fb2", ".fbz", ".cbz", ".pdf"}
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+DESC = ".txt"   # a same-name .txt next to a book is its description (shown before reading)
 
 
 def passphrase():
@@ -109,7 +110,7 @@ def main():
     if prev.is_file():
         old = json.loads(prev.read_text())
     files = sorted(p for p in BOOKS.rglob("*") if p.is_file() and not p.name.startswith(".")
-                   and p.suffix.lower() not in IMAGES)
+                   and p.suffix.lower() not in IMAGES and p.suffix.lower() != DESC)
     need_calibre = [p for p in files if p.suffix.lower() not in NATIVE]
     if need_calibre and not shutil.which("ebook-convert"):
         sys.exit("These books need calibre to convert them (sudo apt install calibre): "
@@ -142,6 +143,8 @@ def main():
             side = next((q for q in p.parent.glob(p.stem + ".*") if q.suffix.lower() in IMAGES), None)
             if side:
                 cover = side.read_bytes()   # your own cover image always wins
+            dfile = p.with_suffix(DESC)
+            desc = dfile.read_text(encoding="utf-8").strip() if dfile.is_file() else ""
             t, a = from_name(p.stem)
             title, author = title or t, author or a
             cover_name = None
@@ -157,7 +160,7 @@ def main():
             added[bid] = old.get(bid) or int(time.time())
             books.append({"id": bid, "f": hashlib.sha1(bid.encode()).hexdigest()[:16] + ext, "title": title,
                           "author": author, "ext": ext, "size": sum(c[1] for c in chunks), "added": added[bid],
-                          "cover": cover_name, "chunks": chunks})
+                          "cover": cover_name, "chunks": chunks, "desc": desc})
         if total > MAX_SITE:
             sys.exit(f"the library is over {MAX_SITE >> 20} MB, which is more than GitHub Pages allows. Remove some books.")
     prev.write_text(json.dumps(added, indent=1))
