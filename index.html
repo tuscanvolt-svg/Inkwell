@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Inkwell">
+<meta name="theme-color" content="#f4efe6">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+<title>Inkwell</title>
+</head>
+<body>
+
+<div id="gate" hidden>
+  <div class="gate-card">
+    <img src="icons/icon-192.png" alt="" width="72" height="72">
+    <h1>Inkwell</h1>
+    <p id="gate-text">Type the library password to open your books.</p>
+    <form id="gate-form">
+      <input id="gate-pass" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Password" aria-label="Library password">
+      <button type="submit">Open library</button>
+    </form>
+  </div>
+</div>
+
+<div id="library" hidden>
+  <header class="top">
+    <h1 id="lib-title">Library</h1>
+    <div class="top-actions">
+      <input id="search" type="search" placeholder="Search" aria-label="Search books">
+      <button id="save-all" class="pill">Save all</button>
+    </div>
+  </header>
+  <div id="install" class="banner" hidden>
+    <span>To keep your books on this iPad, tap the Share button <b aria-hidden="true">&#x2B06;&#xFE0E;</b> and choose <b>Add to Home Screen</b>. Then open Inkwell from its icon.</span>
+    <button id="install-close" aria-label="Hide">&times;</button>
+  </div>
+  <div id="status" class="banner" hidden></div>
+  <section id="continue-section" hidden>
+    <h2>Continue reading</h2>
+    <div id="continue" class="row"></div>
+  </section>
+  <section>
+    <div class="section-head">
+      <h2>All books</h2>
+      <select id="sort" aria-label="Sort books">
+        <option value="title">Title</option>
+        <option value="author">Author</option>
+        <option value="added">Recently added</option>
+      </select>
+    </div>
+    <div id="grid" class="grid"></div>
+    <p id="empty" class="empty" hidden>No books yet.</p>
+  </section>
+</div>
+
+<div id="reader" hidden>
+  <div id="view-host"></div>
+  <header id="r-top" class="bar">
+    <button id="r-back" aria-label="Back to library">&#x2039; Library</button>
+    <span id="r-title"></span>
+    <span class="bar-right">
+      <button id="r-toc-btn" aria-label="Contents">Contents</button>
+      <button id="r-aa-btn" aria-label="Text settings">Aa</button>
+    </span>
+  </header>
+  <footer id="r-bottom" class="bar">
+    <input id="r-slider" type="range" min="0" max="1" step="any" aria-label="Position in book">
+    <span id="r-where"></span>
+  </footer>
+  <div id="r-toc" class="panel" hidden><h3>Contents</h3><ol id="r-toc-list"></ol></div>
+  <div id="r-aa" class="panel small" hidden>
+    <div class="opt-row"><button data-size="-1" aria-label="Smaller text">A</button><button data-size="1" aria-label="Bigger text" class="big">A</button></div>
+    <div class="opt-row">
+      <button data-theme="light" class="sw light" aria-label="Light">Light</button>
+      <button data-theme="sepia" class="sw sepia" aria-label="Sepia">Sepia</button>
+      <button data-theme="dark" class="sw dark" aria-label="Dark">Dark</button>
+    </div>
+    <div class="opt-row"><button data-font="serif">Serif</button><button data-font="sans">Sans</button></div>
+  </div>
+</div>
+
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-card">
+    <h3 id="sheet-title"></h3>
+    <p id="sheet-author"></p>
+    <button id="sheet-read" class="pill wide">Read</button>
+    <button id="sheet-save" class="pill wide"></button>
+    <button id="sheet-close" class="link">Close</button>
+  </div>
+</div>
+
+<div id="busy" class="sheet" hidden><div class="sheet-card"><p id="busy-text"></p><progress id="busy-bar" max="1"></progress></div></div>
+<div id="toast" role="status"></div>
+<pre id="log" hidden></pre>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

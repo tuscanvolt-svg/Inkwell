@@ -1,0 +1,534 @@
+import './foliate/view.js'
+
+const $ = s => document.querySelector(s)
+const enc = new TextEncoder()
+
+// ---------- error log (tap the "Library" title 5 times to see it)
+const logLines = JSON.parse(localStorage.getItem('log') || '[]')
+const log = msg => {
+    logLines.push(new Date().toISOString().slice(5, 19) + ' ' + msg)
+    localStorage.setItem('log', JSON.stringify(logLines.slice(-80)))
+}
+addEventListener('error', e => log(`${e.message} @ ${e.filename}:${e.lineno}`))
+addEventListener('unhandledrejection', e => log('promise: ' + (e.reason?.stack || e.reason)))
+let taps = []
+$('#lib-title').addEventListener('click', () => {
+    taps = [...taps.filter(t => Date.now() - t < 2000), Date.now()]
+    if (taps.length >= 5) { $('#log').textContent = logLines.join('\n') || '(empty)'; $('#log').hidden = false; taps = [] }
+})
+$('#log').addEventListener('click', () => $('#log').hidden = true)
+
+let toastTimer
+const toast = msg => {
+    $('#toast').textContent = msg
+    $('#toast').classList.add('show')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => $('#toast').classList.remove('show'), 3500)
+}
+
+// ---------- tiny IndexedDB key/value store
+const dbp = new Promise((ok, fail) => {
+    const r = indexedDB.open('inkwell', 1)
+    r.onupgradeneeded = () => r.result.createObjectStore('kv')
+    r.onsuccess = () => ok(r.result)
+    r.onerror = () => fail(r.error)
+})
+const idb = async (mode, fn) => {
+    const db = await dbp
+    return new Promise((ok, fail) => {
+        const t = db.transaction('kv', mode)
+        const req = fn(t.objectStore('kv'))
+        t.oncomplete = () => ok(req.result)
+        t.onerror = () => fail(t.error)
+    })
+}
+const get = k => idb('readonly', s => s.get(k))
+const put = (k, v) => idb('readwrite', s => s.put(v, k))
+const del = k => idb('readwrite', s => s.delete(k))
+
+// ---------- crypto: the password becomes the AES key; files are 12-byte nonce + AES-GCM ciphertext
+let keyRaw, aesKey
+const derive = async pass => {
+    const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits'])
+    return new Uint8Array(await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('inkwell-library'), iterations: 600000 }, base, 256))
+}
+const useKey = async raw => {
+    keyRaw = raw
+    aesKey = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])
+}
+const unseal = async buf => {
+    const b = new Uint8Array(buf)
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, 12) }, aesKey, b.subarray(12))
+}
+
+// ---------- state
+let books = []
+let progress = {}   // id -> { cfi, fraction, ext, at }  never removed, so a removed download keeps its place
+let saved = {}      // id -> true when the whole book is in OPFS
+let settings = { size: 100, theme: 'light', font: 'serif' }
+const covers = new Map()   // id -> object URL
+
+const loadCatalog = async () => {
+    try {
+        const res = await fetch('catalog.bin', { cache: 'no-store' })
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        const buf = await res.arrayBuffer()
+        let cat
+        try { cat = JSON.parse(new TextDecoder().decode(await unseal(buf))) }
+        catch { return 'badkey' }
+        await put('catalog', cat)
+        return cat
+    } catch (e) {
+        log('catalog offline: ' + e)
+        return (await get('catalog')) || 'offline'
+    }
+}
+
+// ---------- start
+const start = async () => {
+    navigator.serviceWorker?.register('sw.js').catch(e => log('sw: ' + e))
+    navigator.storage?.persist?.().catch(() => {})
+    progress = (await get('progress')) || {}
+    saved = (await get('saved')) || {}
+    settings = { ...settings, ...(await get('settings')) }
+    const stored = await get('key')
+    const fromLink = new URLSearchParams(location.hash.slice(1)).get('p')
+    if (stored) await useKey(stored)
+    else if (fromLink) await useKey(await derive(fromLink))
+    else return showGate()
+    const cat = await loadCatalog()
+    if (cat === 'badkey') return showGate('That password did not work. Try again.')
+    if (cat === 'offline') return showGate('Connect to the internet the first time you open your library.')
+    if (!stored) await put('key', keyRaw)
+    books = cat.books
+    showLibrary()
+}
+
+const showGate = msg => {
+    if (msg) $('#gate-text').textContent = msg
+    $('#gate').hidden = false
+    $('#library').hidden = true
+}
+$('#gate-form').addEventListener('submit', async e => {
+    e.preventDefault()
+    const typed = $('#gate-pass').value.trim()
+    if (!typed) return
+    $('#gate-text').textContent = 'Opening...'
+    for (const pass of new Set([typed, typed.toLowerCase()])) {
+        await useKey(await derive(pass))
+        const cat = await loadCatalog()
+        if (cat === 'offline') return $('#gate-text').textContent = 'No internet. Connect and try again.'
+        if (cat !== 'badkey') {
+            await put('key', keyRaw)
+            books = cat.books
+            $('#gate').hidden = true
+            return showLibrary()
+        }
+    }
+    $('#gate-text').textContent = 'That password did not work. Try again.'
+})
+
+// ---------- library
+const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches
+const isApple = /iPad|iPhone/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+
+const showLibrary = async () => {
+    $('#library').hidden = false
+    $('#install').hidden = standalone || !isApple || localStorage.getItem('installHidden') === '1'
+    onlineBanner()
+    render()
+    // the system may have cleared storage: forget saved books whose file is gone
+    const root = await navigator.storage.getDirectory()
+    let changed = false
+    for (const id of Object.keys(saved)) {
+        const b = books.find(x => x.id === id)
+        const ok = b && await root.getFileHandle(b.f).then(() => true, () => false)
+        if (!ok) { delete saved[id]; changed = true }
+    }
+    if (changed) { await put('saved', saved); render() }
+}
+$('#install-close').addEventListener('click', () => { localStorage.setItem('installHidden', '1'); $('#install').hidden = true })
+const onlineBanner = () => {
+    $('#status').hidden = navigator.onLine
+    $('#status').textContent = "You're offline. Books saved on this iPad still open."
+}
+addEventListener('online', onlineBanner)
+addEventListener('offline', onlineBanner)
+
+const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 360
+
+const card = b => {
+    const el = document.createElement('button')
+    el.className = 'book'
+    el.dataset.id = b.id
+    const cover = document.createElement('div')
+    cover.className = 'cover'
+    const made = document.createElement('div')
+    made.className = 'made'
+    const h = hue(b.id)
+    made.style.background = `linear-gradient(160deg, hsl(${h} 35% 38%), hsl(${(h + 40) % 360} 40% 22%))`
+    made.append(Object.assign(document.createElement('b'), { textContent: b.title }),
+        Object.assign(document.createElement('i'), { textContent: b.author }))
+    cover.append(made)
+    const url = covers.get(b.id)
+    if (url) cover.append(Object.assign(document.createElement('img'), { src: url, alt: '' }))
+    else loadCover(b)
+    const badge = document.createElement('span')
+    cover.append(badge)
+    el.append(cover)
+    const meta = document.createElement('div')
+    meta.className = 'meta'
+    meta.append(Object.assign(document.createElement('div'), { className: 't', textContent: b.title }),
+        Object.assign(document.createElement('div'), { className: 'a', textContent: b.author }))
+    const p = progress[b.id]?.fraction
+    if (p) {
+        const bar = document.createElement('div')
+        bar.className = 'prog'
+        bar.append(Object.assign(document.createElement('i'), { style: `width:${Math.round(p * 100)}%` }))
+        meta.append(bar)
+    }
+    el.append(meta)
+    paintBadge(b, badge)
+    return el
+}
+
+const paintBadge = (b, badge) => {
+    const job = jobs.get(b.id)
+    if (job) { badge.className = 'ring'; badge.style.setProperty('--p', job.at / b.size); badge.textContent = ''; return }
+    badge.className = saved[b.id] ? 'badge saved' : 'badge'
+    badge.textContent = saved[b.id] ? '\u2713' : '\u2601\uFE0E'
+    badge.title = saved[b.id] ? 'Saved on this iPad' : 'Not saved yet'
+}
+const repaint = b => document.querySelectorAll(`.book[data-id="${CSS.escape(b.id)}"] .cover > span`).forEach(s => paintBadge(b, s))
+
+const loadCover = async b => {
+    if (covers.has(b.id)) return
+    covers.set(b.id, null)   // only try once per session
+    try {
+        let blob = await get('cover:' + b.id)
+        if (!blob && b.cover) {
+            const res = await fetch('data/' + b.cover)
+            if (!res.ok) return covers.delete(b.id)
+            blob = new Blob([await unseal(await res.arrayBuffer())], { type: 'image/jpeg' })
+            await put('cover:' + b.id, blob)
+        }
+        if (!blob) return
+        const url = URL.createObjectURL(blob)
+        covers.set(b.id, url)
+        document.querySelectorAll(`.book[data-id="${CSS.escape(b.id)}"] .cover`).forEach(c =>
+            c.querySelector('img') || c.insertBefore(Object.assign(document.createElement('img'), { src: url, alt: '' }), c.querySelector('span')))
+    } catch (e) {
+        covers.delete(b.id)
+        log('cover ' + b.id + ': ' + e)
+    }
+}
+
+const render = () => {
+    const q = $('#search').value.trim().toLowerCase()
+    const sort = $('#sort').value
+    const list = books.filter(b => !q || (b.title + ' ' + b.author).toLowerCase().includes(q))
+    const cmp = {
+        title: (a, b) => a.title.localeCompare(b.title),
+        author: (a, b) => a.author.localeCompare(b.author) || a.title.localeCompare(b.title),
+        added: (a, b) => b.added - a.added,
+    }[sort]
+    $('#grid').replaceChildren(...list.sort(cmp).map(card))
+    $('#empty').hidden = books.length > 0
+    $('#empty').textContent = books.length ? '' : 'No books yet.'
+    const recent = books.filter(b => progress[b.id]).sort((a, b) => progress[b.id].at - progress[a.id].at).slice(0, 12)
+    $('#continue-section').hidden = !recent.length || !!q
+    $('#continue').replaceChildren(...recent.map(card))
+    const left = books.filter(b => !saved[b.id]).length
+    $('#save-all').hidden = !books.length
+    $('#save-all').disabled = !left || jobs.size > 0
+    $('#save-all').textContent = jobs.size ? `Saving... (${jobs.size} left)` : left ? 'Save all' : 'All saved \u2713'
+}
+$('#search').addEventListener('input', render)
+$('#sort').value = localStorage.getItem('sort') || 'title'
+$('#sort').addEventListener('change', () => { localStorage.setItem('sort', $('#sort').value); render() })
+
+// tap a cover to read; tap its little badge, or hold the book, for save/remove
+let holdTimer, held = false
+const bookOf = e => books.find(b => b.id === e.target.closest('.book')?.dataset.id)
+for (const area of [$('#grid'), $('#continue')]) {
+    area.addEventListener('click', e => {
+        const b = bookOf(e)
+        if (!b || held) return
+        if (e.target.closest('.badge, .ring')) openSheet(b)
+        else openBook(b)
+    })
+    area.addEventListener('pointerdown', e => {
+        held = false
+        const b = bookOf(e)
+        if (b) holdTimer = setTimeout(() => { held = true; openSheet(b) }, 550)
+    })
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave', 'scroll'])
+        area.addEventListener(ev, () => clearTimeout(holdTimer), true)
+    area.addEventListener('contextmenu', e => e.preventDefault())
+}
+
+let sheetBook
+const openSheet = b => {
+    sheetBook = b
+    $('#sheet-title').textContent = b.title
+    $('#sheet-author').textContent = [b.author, (b.size / 1048576).toFixed(1) + ' MB'].filter(Boolean).join(' \u00b7 ')
+    $('#sheet-save').textContent = jobs.has(b.id) ? 'Saving...' : saved[b.id] ? 'Remove from this iPad' : 'Save to this iPad'
+    $('#sheet').hidden = false
+}
+$('#sheet-close').addEventListener('click', () => $('#sheet').hidden = true)
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') $('#sheet').hidden = true })
+$('#sheet-read').addEventListener('click', () => { $('#sheet').hidden = true; openBook(sheetBook) })
+$('#sheet-save').addEventListener('click', async () => {
+    const b = sheetBook
+    $('#sheet').hidden = true
+    if (jobs.has(b.id)) return
+    if (saved[b.id]) {
+        if (!confirm(`Remove "${b.title}" from this iPad? Your place in the book is kept.`)) return
+        const root = await navigator.storage.getDirectory()
+        await root.removeEntry(b.f).catch(() => {})
+        delete saved[b.id]
+        await put('saved', saved)
+        render()
+        toast('Removed. You can save it again anytime.')
+    } else {
+        download(b).then(() => toast(`"${b.title}" is saved on this iPad.`), () => {})
+    }
+})
+$('#save-all').addEventListener('click', () => {
+    if (!navigator.onLine) return toast('Connect to the internet to save books.')
+    books.filter(b => !saved[b.id]).forEach(b => download(b).catch(() => {}))
+})
+
+// ---------- downloads, one at a time in a worker
+const worker = new Worker('dl.js')
+const jobs = new Map()   // id -> job, in order
+let current = null, busyBook = null
+const download = (b, first = false) => {
+    if (saved[b.id]) return Promise.resolve()
+    let job = jobs.get(b.id)
+    if (!job) {
+        job = { b, at: 0 }
+        job.promise = new Promise((ok, fail) => { job.ok = ok; job.fail = fail })
+        jobs.set(b.id, job)
+    }
+    if (first && job !== current) {   // the book she tapped jumps the queue
+        jobs.delete(b.id)
+        const rest = [...jobs]
+        jobs.clear()
+        jobs.set(b.id, job)
+        rest.forEach(([k, v]) => jobs.set(k, v))
+    }
+    pump()
+    render()
+    return job.promise
+}
+const pump = () => {
+    if (current) return
+    current = [...jobs.values()][0]
+    if (current) worker.postMessage({ f: current.b.f, chunks: current.b.chunks, keyRaw })
+}
+worker.onmessage = async ({ data }) => {
+    const job = current
+    if (data.at != null) {
+        job.at = data.at
+        repaint(job.b)
+        if (busyBook === job.b) $('#busy-bar').value = job.at / job.b.size
+        return
+    }
+    current = null
+    jobs.delete(job.b.id)
+    if (data.done) {
+        saved[job.b.id] = true
+        await put('saved', saved)
+        job.ok()
+    } else {
+        log(`download ${job.b.id}: ${data.error}`)
+        if (busyBook !== job.b) toast(`Could not save "${job.b.title}". Check the internet and try again.`)
+        job.fail(new Error(data.error))
+    }
+    render()
+    pump()
+}
+
+const openBook = async b => {
+    if (!saved[b.id]) {
+        if (!navigator.onLine) return toast("This book isn't saved on this iPad yet. Connect to the internet to open it.")
+        busyBook = b
+        $('#busy-text').textContent = `Getting "${b.title}" ready...`
+        $('#busy-bar').value = (jobs.get(b.id)?.at || 0) / b.size
+        $('#busy').hidden = false
+        try { await download(b, true) }
+        catch { return toast('Could not get this book. Check the internet and try again.') }
+        finally { busyBook = null; $('#busy').hidden = true }
+    }
+    const root = await navigator.storage.getDirectory()
+    let file
+    try { file = await (await root.getFileHandle(b.f)).getFile() }
+    catch {
+        delete saved[b.id]
+        await put('saved', saved)
+        return navigator.onLine ? openBook(b) : toast('This book is no longer on this iPad. Connect to the internet to get it again.')
+    }
+    openReader(b, file)
+}
+
+// ---------- reader
+let view, book, ready = false, saveTimer, chromeTimer, lastHref
+const THEMES = { light: ['#fbf8f2', '#222'], sepia: ['#f3e7cf', '#4a3b28'], dark: ['#121212', '#d8d2c8'] }
+const FONTS = { serif: '"Iowan Old Style", Palatino, Georgia, serif', sans: '-apple-system, system-ui, sans-serif' }
+
+const css = () => {
+    const [, fg] = THEMES[settings.theme]
+    return `
+    html { color-scheme: ${settings.theme === 'dark' ? 'dark' : 'light'}; }
+    html, body { background: transparent !important; color: ${fg} !important; }
+    html { font-size: ${settings.size}% !important; }
+    body, p, div, span, li, blockquote, td { font-family: ${FONTS[settings.font]} !important; }
+    p, li, blockquote, dd { line-height: 1.55; text-align: justify; -webkit-hyphens: auto; hyphens: auto; widows: 2; orphans: 2; }
+    pre { white-space: pre-wrap !important; }
+    ${settings.theme === 'dark' ? 'body * { color: inherit !important; background-color: transparent !important; } a { color: #9db8ff !important; }' : ''}`
+}
+const applySettings = () => {
+    $('#reader').classList.remove(...Object.keys(THEMES))
+    $('#reader').classList.add(settings.theme)
+    view?.renderer.setStyles?.(css())
+    document.querySelectorAll('#r-aa [data-theme]').forEach(b => b.classList.toggle('on', b.dataset.theme === settings.theme))
+    document.querySelectorAll('#r-aa [data-font]').forEach(b => b.classList.toggle('on', b.dataset.font === settings.font))
+    put('settings', settings)
+}
+$('#r-aa').addEventListener('click', e => {
+    const t = e.target.closest('button')
+    if (!t) return
+    if (t.dataset.size) settings.size = Math.min(200, Math.max(70, settings.size + 10 * +t.dataset.size))
+    if (t.dataset.theme) settings.theme = t.dataset.theme
+    if (t.dataset.font) settings.font = t.dataset.font
+    applySettings()
+})
+
+const chrome = (on, autoHide = false) => {
+    $('#reader').classList.toggle('chrome', on)
+    clearTimeout(chromeTimer)
+    if (!on) { $('#r-toc').hidden = true; $('#r-aa').hidden = true }
+    if (on && autoHide) chromeTimer = setTimeout(() => chrome(false), 2500)
+}
+const tapAt = x => {
+    const w = innerWidth
+    if (!$('#r-toc').hidden || !$('#r-aa').hidden) return chrome(false)
+    if (x < w * 0.3) { chrome(false); view.goLeft() }
+    else if (x > w * 0.7) { chrome(false); view.goRight() }
+    else chrome(!$('#reader').classList.contains('chrome'))
+}
+const keys = e => {
+    if (e.key === 'ArrowLeft') view?.goLeft()
+    else if (e.key === 'ArrowRight' || e.key === ' ') view?.goRight()
+}
+document.addEventListener('keydown', e => { if (!$('#reader').hidden) keys(e) })
+
+const saveProgress = () => {
+    clearTimeout(saveTimer)
+    return put('progress', progress)
+}
+
+const openReader = async (b, file) => {
+    book = b
+    ready = false
+    view = document.createElement('foliate-view')
+    $('#view-host').replaceChildren(view)
+    $('#library').hidden = true
+    $('#reader').hidden = false
+    $('#r-title').textContent = b.title
+    try {
+        await view.open(file)
+    } catch (e) {
+        log(`open ${b.id}: ${e?.stack || e}`)
+        closeReader()
+        return toast("This book can't be opened. It may be copy-protected.")
+    }
+    view.addEventListener('load', ({ detail: { doc } }) => {
+        doc.addEventListener('click', e => {
+            if (e.target.closest?.('a') || doc.getSelection()?.toString()) return
+            tapAt(doc.defaultView.frameElement.getBoundingClientRect().left + e.clientX)
+        })
+        doc.addEventListener('keydown', keys)
+    })
+    view.addEventListener('click', e => tapAt(e.clientX))
+    view.addEventListener('relocate', ({ detail: d }) => {
+        $('#r-slider').value = d.fraction
+        lastHref = d.tocItem?.href
+        $('#r-where').textContent = `${Math.round(d.fraction * 100)}%` + (d.tocItem?.label ? ` \u00b7 ${d.tocItem.label.trim()}` : '')
+        if (!ready) return   // ignore the jump to the start while opening
+        progress[b.id] = { cfi: d.cfi, fraction: d.fraction, ext: b.ext, at: Date.now() }
+        clearTimeout(saveTimer)
+        saveTimer = setTimeout(saveProgress, 400)
+    })
+    applySettings()
+    buildToc(view.book.toc || [])
+    const p = progress[b.id]
+    try {
+        if (p?.cfi && p.ext === b.ext) await view.init({ lastLocation: p.cfi })
+        else {
+            await view.init({ showTextStart: !p })
+            if (p?.fraction) await view.goToFraction(p.fraction)   // same book, new file format: go by percent
+        }
+    } catch (e) {
+        log(`restore ${b.id}: ${e}`)
+        if (p?.fraction) await view.goToFraction(p.fraction).catch(() => {})
+    }
+    ready = true
+    chrome(true, true)
+    if (!b.cover && !covers.get(b.id)) {   // no cover in the catalog: take it from the book now that it is open
+        Promise.resolve(view.book.getCover?.()).then(async blob => {
+            if (!blob) return
+            await put('cover:' + b.id, blob)
+            covers.delete(b.id)
+        }).catch(() => {})
+    }
+}
+
+const buildToc = toc => {
+    const make = items => {
+        const ol = document.createElement('ol')
+        for (const it of items) {
+            const li = document.createElement('li')
+            const btn = Object.assign(document.createElement('button'), { textContent: (it.label || '').trim() })
+            btn.dataset.href = it.href
+            btn.addEventListener('click', () => { view.goTo(it.href).catch(e => log('toc: ' + e)); chrome(false) })
+            li.append(btn)
+            if (it.subitems?.length) li.append(make(it.subitems))
+            ol.append(li)
+        }
+        return ol
+    }
+    $('#r-toc-list').replaceChildren(...make(toc).children)
+    $('#r-toc-btn').hidden = !toc.length
+}
+$('#r-toc-btn').addEventListener('click', () => {
+    $('#r-aa').hidden = true
+    $('#r-toc').hidden = !$('#r-toc').hidden
+    clearTimeout(chromeTimer)
+    document.querySelectorAll('#r-toc-list button').forEach(b => b.classList.toggle('here', b.dataset.href === lastHref))
+    $('#r-toc-list .here')?.scrollIntoView({ block: 'center' })
+})
+$('#r-aa-btn').addEventListener('click', () => {
+    $('#r-toc').hidden = true
+    $('#r-aa').hidden = !$('#r-aa').hidden
+    clearTimeout(chromeTimer)
+})
+$('#r-slider').addEventListener('input', e => view?.goToFraction(+e.target.value))
+$('#r-slider').addEventListener('pointerdown', () => clearTimeout(chromeTimer))
+
+const closeReader = async () => {
+    await saveProgress()
+    view?.close()
+    view?.remove()
+    view = null
+    chrome(false)
+    $('#reader').hidden = true
+    $('#library').hidden = false
+    render()
+}
+$('#r-back').addEventListener('click', closeReader)
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress() })
+
+start().catch(e => { log('start: ' + (e?.stack || e)); showGate('Something went wrong. Close the app and open it again.') })
