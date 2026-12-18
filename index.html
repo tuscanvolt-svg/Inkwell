@@ -41,6 +41,10 @@
     <button id="install-close" aria-label="Hide">&times;</button>
   </div>
   <div id="status" class="banner" hidden></div>
+  <section id="fav-section" hidden>
+    <h2>Favorites</h2>
+    <div id="favs" class="row"></div>
+  </section>
   <section id="continue-section" hidden>
     <h2>Continue reading</h2>
     <div id="continue" class="row"></div>
@@ -66,9 +70,11 @@
     <span id="r-title"></span>
     <span class="bar-right">
       <button id="r-toc-btn" aria-label="Contents">Contents</button>
+      <button id="r-fav-btn" class="heart" aria-label="Favorite"></button>
       <button id="r-aa-btn" aria-label="Text settings">Aa</button>
     </span>
   </header>
+  <button id="r-mini" aria-label="Show menu"></button>
   <footer id="r-bottom" class="bar">
     <input id="r-slider" type="range" min="0" max="1" step="any" aria-label="Position in book">
     <span id="r-where"></span>
@@ -90,6 +96,7 @@
     <h3 id="sheet-title"></h3>
     <p id="sheet-author"></p>
     <button id="sheet-read" class="pill wide">Read</button>
+    <button id="sheet-fav" class="pill wide"></button>
     <button id="sheet-save" class="pill wide"></button>
     <button id="sheet-close" class="link">Close</button>
   </div>

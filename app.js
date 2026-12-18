@@ -65,7 +65,9 @@ const unseal = async buf => {
 // ---------- state
 let books = []
 let progress = {}   // id -> { cfi, fraction, ext, at }  never removed, so a removed download keeps its place
-let saved = {}      // id -> true when the whole book is in OPFS
+let saved = {}      // id -> sig of the copy in OPFS, set when the whole book is there
+const sig = b => b.chunks.map(c => c[0]).join('')   // chunk names follow the content, so a new copy has a new sig
+let favs = {}       // id -> time it was added to Favorites
 let settings = { size: 100, theme: 'light', font: 'serif' }
 const covers = new Map()   // id -> object URL
 
@@ -91,6 +93,7 @@ const start = async () => {
     navigator.storage?.persist?.().catch(() => {})
     progress = (await get('progress')) || {}
     saved = (await get('saved')) || {}
+    favs = (await get('favs')) || {}
     settings = { ...settings, ...(await get('settings')) }
     const stored = await get('key')
     const fromLink = new URLSearchParams(location.hash.slice(1)).get('p')
@@ -138,13 +141,18 @@ const showLibrary = async () => {
     $('#install').hidden = standalone || !isApple || localStorage.getItem('installHidden') === '1'
     onlineBanner()
     render()
-    // the system may have cleared storage: forget saved books whose file is gone
+    // forget saved books whose file is gone (storage cleared) or was replaced by a new copy;
+    // a replaced book downloads again, her place is kept (progress is separate)
     const root = await navigator.storage.getDirectory()
     let changed = false
     for (const id of Object.keys(saved)) {
         const b = books.find(x => x.id === id)
-        const ok = b && await root.getFileHandle(b.f).then(() => true, () => false)
-        if (!ok) { delete saved[id]; changed = true }
+        const ok = b && saved[id] === sig(b) && await root.getFileHandle(b.f).then(() => true, () => false)
+        if (!ok) {
+            if (b) await root.removeEntry(b.f).catch(() => {})
+            delete saved[id]
+            changed = true
+        }
     }
     if (changed) { await put('saved', saved); render() }
 }
@@ -174,6 +182,7 @@ const card = b => {
     const url = covers.get(b.id)
     if (url) cover.append(Object.assign(document.createElement('img'), { src: url, alt: '' }))
     else loadCover(b)
+    if (favs[b.id]) cover.append(Object.assign(document.createElement('i'), { className: 'fav', textContent: '\u2665', title: 'Favorite' }))
     const badge = document.createElement('span')
     cover.append(badge)
     el.append(cover)
@@ -239,6 +248,9 @@ const render = () => {
     const recent = books.filter(b => progress[b.id]).sort((a, b) => progress[b.id].at - progress[a.id].at).slice(0, 12)
     $('#continue-section').hidden = !recent.length || !!q
     $('#continue').replaceChildren(...recent.map(card))
+    const fav = books.filter(b => favs[b.id]).sort((a, b) => favs[b.id] - favs[a.id])
+    $('#fav-section').hidden = !fav.length || !!q
+    $('#favs').replaceChildren(...fav.map(card))
     const left = books.filter(b => !saved[b.id]).length
     $('#save-all').hidden = !books.length
     $('#save-all').disabled = !left || jobs.size > 0
@@ -251,7 +263,7 @@ $('#sort').addEventListener('change', () => { localStorage.setItem('sort', $('#s
 // tap a cover to read; tap its little badge, or hold the book, for save/remove
 let holdTimer, held = false
 const bookOf = e => books.find(b => b.id === e.target.closest('.book')?.dataset.id)
-for (const area of [$('#grid'), $('#continue')]) {
+for (const area of [$('#grid'), $('#continue'), $('#favs')]) {
     area.addEventListener('click', e => {
         const b = bookOf(e)
         if (!b || held) return
@@ -273,12 +285,23 @@ const openSheet = b => {
     sheetBook = b
     $('#sheet-title').textContent = b.title
     $('#sheet-author').textContent = [b.author, (b.size / 1048576).toFixed(1) + ' MB'].filter(Boolean).join(' \u00b7 ')
+    $('#sheet-fav').textContent = favs[b.id] ? 'Remove from Favorites' : 'Add to Favorites'
     $('#sheet-save').textContent = jobs.has(b.id) ? 'Saving...' : saved[b.id] ? 'Remove from this iPad' : 'Save to this iPad'
     $('#sheet').hidden = false
 }
 $('#sheet-close').addEventListener('click', () => $('#sheet').hidden = true)
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') $('#sheet').hidden = true })
 $('#sheet-read').addEventListener('click', () => { $('#sheet').hidden = true; openBook(sheetBook) })
+const toggleFav = async b => {
+    if (favs[b.id]) delete favs[b.id]
+    else favs[b.id] = Date.now()
+    await put('favs', favs)
+    $('#r-fav-btn').classList.toggle('on', !!favs[b.id])
+    $('#r-fav-btn').textContent = favs[b.id] ? '\u2665' : '\u2661'
+    return !!favs[b.id]
+}
+$('#sheet-fav').addEventListener('click', async () => { $('#sheet').hidden = true; await toggleFav(sheetBook); render() })
+$('#r-fav-btn').addEventListener('click', async () => toast(await toggleFav(book) ? 'Added to Favorites' : 'Removed from Favorites'))
 $('#sheet-save').addEventListener('click', async () => {
     const b = sheetBook
     $('#sheet').hidden = true
@@ -339,7 +362,7 @@ worker.onmessage = async ({ data }) => {
     current = null
     jobs.delete(job.b.id)
     if (data.done) {
-        saved[job.b.id] = true
+        saved[job.b.id] = sig(job.b)
         await put('saved', saved)
         job.ok()
     } else {
@@ -410,15 +433,29 @@ const chrome = (on, autoHide = false) => {
     $('#reader').classList.toggle('chrome', on)
     clearTimeout(chromeTimer)
     if (!on) { $('#r-toc').hidden = true; $('#r-aa').hidden = true }
-    if (on && autoHide) chromeTimer = setTimeout(() => chrome(false), 2500)
+    if (on && autoHide) chromeTimer = setTimeout(() => chrome(false), 4000)
 }
-const tapAt = x => {
+// left quarter = back a page, right quarter = forward, middle or top strip = show/hide the menu bars
+const tapAt = (x, y) => {
     const w = innerWidth
     if (!$('#r-toc').hidden || !$('#r-aa').hidden) return chrome(false)
-    if (x < w * 0.3) { chrome(false); view.goLeft() }
-    else if (x > w * 0.7) { chrome(false); view.goRight() }
-    else chrome(!$('#reader').classList.contains('chrome'))
+    if (y < innerHeight * 0.15 || (x >= w * 0.25 && x <= w * 0.75)) chrome(!$('#reader').classList.contains('chrome'))
+    else if (x < w * 0.25) { chrome(false); view.goLeft() }
+    else { chrome(false); view.goRight() }
 }
+// pointer events, not click: iPad Safari often sends no click for taps on plain text
+const onTap = (target, toPage, skip = () => false) => {
+    let start
+    target.addEventListener('pointerdown', e => { start = { x: e.clientX, y: e.clientY, t: Date.now() } })
+    target.addEventListener('pointerup', e => {
+        const s = start
+        start = null
+        if (!s || Math.hypot(e.clientX - s.x, e.clientY - s.y) > 12 || Date.now() - s.t > 500 || skip(e)) return   // a swipe or a hold
+        const [x, y] = toPage(e.clientX, e.clientY)
+        tapAt(x, y)
+    })
+}
+$('#r-mini').addEventListener('click', () => chrome(true))
 const keys = e => {
     if (e.key === 'ArrowLeft') view?.goLeft()
     else if (e.key === 'ArrowRight' || e.key === ' ') view?.goRight()
@@ -438,6 +475,8 @@ const openReader = async (b, file) => {
     $('#library').hidden = true
     $('#reader').hidden = false
     $('#r-title').textContent = b.title
+    $('#r-fav-btn').classList.toggle('on', !!favs[b.id])
+    $('#r-fav-btn').textContent = favs[b.id] ? '\u2665' : '\u2661'
     try {
         await view.open(file)
     } catch (e) {
@@ -446,17 +485,17 @@ const openReader = async (b, file) => {
         return toast("This book can't be opened. It may be copy-protected.")
     }
     view.addEventListener('load', ({ detail: { doc } }) => {
-        doc.addEventListener('click', e => {
-            if (e.target.closest?.('a') || doc.getSelection()?.toString()) return
-            tapAt(doc.defaultView.frameElement.getBoundingClientRect().left + e.clientX)
-        })
+        onTap(doc, (x, y) => {
+            const r = doc.defaultView.frameElement.getBoundingClientRect()
+            return [r.left + x, r.top + y]
+        }, e => e.target.closest?.('a') || doc.getSelection()?.toString())
         doc.addEventListener('keydown', keys)
     })
-    view.addEventListener('click', e => tapAt(e.clientX))
+    onTap(view, (x, y) => [x, y])
     view.addEventListener('relocate', ({ detail: d }) => {
         $('#r-slider').value = d.fraction
         lastHref = d.tocItem?.href
-        $('#r-where').textContent = `${Math.round(d.fraction * 100)}%` + (d.tocItem?.label ? ` \u00b7 ${d.tocItem.label.trim()}` : '')
+        $('#r-where').textContent = $('#r-mini').textContent = `${Math.round(d.fraction * 100)}%` + (d.tocItem?.label ? ` \u00b7 ${d.tocItem.label.trim()}` : '')
         if (!ready) return   // ignore the jump to the start while opening
         progress[b.id] = { cfi: d.cfi, fraction: d.fraction, ext: b.ext, at: Date.now() }
         clearTimeout(saveTimer)
