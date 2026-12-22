@@ -68,6 +68,7 @@ let books = []
 let progress = {}   // id -> { cfi, fraction, ext, at }  never removed, so a removed download keeps its place
 let saved = {}      // id -> sig of the copy in OPFS, set when the whole book is there
 const sig = b => b.chunks.map(c => c[0]).join('')   // chunk names follow the content, so a new copy has a new sig
+let partial = {}    // id -> sig of the copy a download was started for
 let favs = {}       // id -> time it was added to Favorites
 let notes = {}      // id -> [{ value: cfi, color, text, note, page, where, frac, at }]  highlights and notes, saved on this iPad (IndexedDB) and kept forever
 let settings = { size: 100, theme: 'light', font: 'serif' }
@@ -95,6 +96,7 @@ const start = async () => {
     navigator.storage?.persist?.().catch(() => {})
     progress = (await get('progress')) || {}
     saved = (await get('saved')) || {}
+    partial = (await get('partial')) || {}
     favs = (await get('favs')) || {}
     notes = (await get('notes')) || {}
     settings = { ...settings, ...(await get('settings')) }
@@ -219,11 +221,13 @@ const loadCover = async b => {
     covers.set(b.id, null)   // only try once per session
     try {
         let blob = await get('cover:' + b.id)
-        if (!blob && b.cover) {
-            const res = await fetch('data/' + b.cover)
-            if (!res.ok) return covers.delete(b.id)
-            blob = new Blob([await unseal(await res.arrayBuffer())], { type: 'image/jpeg' })
-            await put('cover:' + b.id, blob)
+        if (b.cover && (!blob || await get('cover-of:' + b.id) !== b.cover)) {   // none yet, or the book got a new cover
+            const res = await fetch('data/' + b.cover).catch(e => { if (!blob) throw e })
+            if (res?.ok) {
+                blob = new Blob([await unseal(await res.arrayBuffer())], { type: 'image/jpeg' })
+                await put('cover:' + b.id, blob)
+                await put('cover-of:' + b.id, b.cover)
+            } else if (!blob) return covers.delete(b.id)
         }
         if (!blob) return
         const url = URL.createObjectURL(blob)
@@ -354,7 +358,11 @@ const download = (b, first = false) => {
 const pump = () => {
     if (current) return
     current = [...jobs.values()][0]
-    if (current) worker.postMessage({ f: current.b.f, chunks: current.b.chunks, keyRaw })
+    if (!current) return
+    const { id, f, chunks } = current.b
+    const fresh = partial[id] !== sig(current.b)   // half a download of an older copy must not be continued with the new one
+    if (fresh) { partial[id] = sig(current.b); put('partial', partial).catch(() => {}) }
+    worker.postMessage({ f, chunks, keyRaw, fresh })
 }
 worker.onmessage = async ({ data }) => {
     const job = current

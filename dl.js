@@ -1,11 +1,12 @@
 // Downloads one book: fetch each encrypted piece, decrypt it, write it into the app's private storage (OPFS).
 // Runs in a worker because Safari only allows OPFS writes there. Resumes where it stopped.
-onmessage = async ({ data: { f, chunks, keyRaw } }) => {
+onmessage = async ({ data: { f, chunks, keyRaw, fresh } }) => {
     try {
         const key = await crypto.subtle.importKey('raw', keyRaw, 'AES-GCM', false, ['decrypt'])
         const root = await navigator.storage.getDirectory()
         const handle = await (await root.getFileHandle(f, { create: true })).createSyncAccessHandle()
         try {
+            if (fresh) await handle.truncate(0)
             const have = await handle.getSize()
             let at = 0
             for (const [name, len] of chunks) {
